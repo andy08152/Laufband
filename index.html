@@ -521,7 +521,10 @@ function parseHnk(v){
 // Datenkanal FEE7/FEC8: Frames "FA F1 <Typ> ... <Summe>"
 const C_FEC8 = U(0xfec8);
 let fecStatLog = 0, fecLastT = -1, fecSpeed = 0, fecState = null, fecLastKcal = -1;
+let lastFec = 0, pauseWake = 0;
 function parseFec8(v){
+  lastFec = Date.now();
+  const wp = $("#warnProto"); if(wp.style.display === "block" && /Standby/.test(wp.textContent)) wp.style.display = "none";
   const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   if(b[0] !== 0xFA || b[1] !== 0xF1){ log("◀ fec8 "+hex(v)); return; }
   const t = b[2];
@@ -564,7 +567,11 @@ function parseFec8(v){
 // Der Takt kommt aus einem Web Worker, weil der Browser normale Timer im Hintergrund stark ausbremst.
 let lastRx = 0;
 function keepAlive(){
-  if(S.proto === "hnk" && S.hw && Date.now() - hnkLast > 15000) hnkWrite(HNK_READY);
+  if(S.proto !== "hnk" || !S.hw) return;
+  // In der Pause schläft die Motorsteuerung sonst nach kurzer Zeit ein.
+  // Der Stopp-Befehl erreicht sie nachweislich und ist bei stehendem Band harmlos.
+  if(S.paused && !S.belt && Date.now() - pauseWake > 30000){ pauseWake = Date.now(); hnkWrite(HNK_STOP); return; }
+  if(Date.now() - hnkLast > 15000) hnkWrite(HNK_READY);
 }
 try{
   const src = "setInterval(()=>postMessage(1), 4000);";
@@ -593,7 +600,23 @@ async function ensureControl(){ if(!S.control) await requestControl(); }
 async function cmdStart(){
   if(!canCtl()){ needConn(); return; }
   if(S.proto === "hnk"){
+    S.paused = false;          // sofort, damit das Pausen-Signal nicht mehr dazwischenfunkt
+    // Hat die Motorsteuerung länger nichts gemeldet, schläft sie vielleicht: erst Handshake wiederholen
+    if(Date.now() - lastFec > 45000){
+      log("Steuerung seit "+Math.round((Date.now()-lastFec)/1000)+" s still – Weckversuch.");
+      await hnkWrite([0x88]); await sleep(500);
+      await hnkWrite(HNK_READY); await sleep(500);
+    }
+    const sentAt = Date.now();
     await hnkWrite(HNK_START);
+    setTimeout(() => {
+      if(lastFec < sentAt){
+        log("Keine Antwort der Motorsteuerung auf Start (Standby?).");
+        const w = $("#warnProto");
+        w.innerHTML = "Das Band reagiert nicht – es ist vermutlich im <b>Standby</b>. Bitte eine Taste an der Fernbedienung drücken oder das Band am Netzschalter aus- und wieder einschalten, dann <b>Verbinden</b>.";
+        w.style.display = "block";
+      }
+    }, 5000);
     S.paused = false;
     beginSession();
     // Band zählt nach dem Start ca. 3 s herunter – Zielgeschwindigkeit danach sicherheitshalber zweimal senden
