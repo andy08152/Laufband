@@ -2,7 +2,7 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src 'none'; connect-src 'none'; frame-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
 <meta name="mobile-web-app-capable" content="yes">
@@ -395,7 +395,9 @@ async function setup(){
 }
 
 function onDisconnected(){
-  log("Verbindung getrennt.");
+  const ago = t => t ? Math.round((Date.now()-t)/1000)+" s" : "–";
+  log("Verbindung getrennt. Letzte Daten vom Band vor "+ago(lastRx)+", letztes Signal an das Band vor "+ago(hnkLast)+
+      ", Seite "+(document.visibilityState === "visible" ? "sichtbar" : "im Hintergrund")+(S.paused ? ", Pause aktiv" : "")+".");
   S.cp = null; S.hw = null; S.proto = null; S.control = false; S.belt = false;
   setStatus("Verbindung getrennt");
   if(S.userDisc || !cfg.autoRe) return;
@@ -404,8 +406,17 @@ function onDisconnected(){
   const retry = async () => {
     if(!S.dev || S.dev.gatt.connected || S.userDisc) return;
     tries++;
-    try{ await setup(); say("Wieder verbunden"); }
-    catch(e){ log("Neuverbindung "+tries+" fehlgeschlagen: "+e.message); if(tries < 5) setTimeout(retry, 2000*tries); else setStatus("Nicht verbunden"); }
+    try{ await setup(); log("Wieder verbunden (Versuch "+tries+")."); }
+    catch(e){
+      if(tries === 1 || tries % 5 === 0) log("Neuverbindung "+tries+" fehlgeschlagen: "+e.message);
+      if(tries < 40){ setStatus("Verbindung getrennt – neuer Versuch "+tries+" …","busy"); setTimeout(retry, 3000); }
+      else{
+        setStatus("Nicht verbunden");
+        const w = $("#warnProto");
+        w.innerHTML = "Das Band antwortet nicht mehr. Bitte am Netzschalter aus- und wieder einschalten und dann <b>Verbinden</b> tippen.";
+        w.style.display = "block";
+      }
+    }
   };
   setTimeout(retry, 1000);
 }
@@ -418,6 +429,8 @@ function disconnect(){
 
 /* ---------- Eingehende Daten ---------- */
 function onNotify(c, v){
+  lastRx = Date.now();
+  keepAlive();
   if(c.uuid === C_FFB1) return parseHnk(v);
   if(c.uuid === C_FEC8) return parseFec8(v);
   if(c.uuid === C_TD) return parseTreadmill(v);
@@ -547,8 +560,18 @@ function parseFec8(v){
   }
 }
 
-// Verbindung wach halten (Band trennt sonst nach längerer Ruhe)
-setInterval(() => { if(S.proto === "hnk" && S.hw && Date.now() - hnkLast > 30000) hnkWrite(HNK_READY); }, 5000);
+// Verbindung wach halten (Band trennt sonst nach längerer Ruhe).
+// Der Takt kommt aus einem Web Worker, weil der Browser normale Timer im Hintergrund stark ausbremst.
+let lastRx = 0;
+function keepAlive(){
+  if(S.proto === "hnk" && S.hw && Date.now() - hnkLast > 15000) hnkWrite(HNK_READY);
+}
+try{
+  const src = "setInterval(()=>postMessage(1), 4000);";
+  const wk = new Worker(URL.createObjectURL(new Blob([src], {type:"text/javascript"})));
+  wk.onmessage = keepAlive;
+}catch(e){ log("Hintergrund-Takt nicht verfügbar, nutze normalen Timer."); }
+setInterval(keepAlive, 4000);
 const canCtl = () => S.proto === "hnk" ? !!S.hw : !!S.cp;
 
 /* ---------- Befehle (FTMS) ---------- */
