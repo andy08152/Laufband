@@ -456,7 +456,7 @@ function parseTreadmill(v){
   if(has(9)) o += 1;
   if(has(10)){ S.time = v.getUint16(o,true); S.devTime = true; o += 2; }
   S.belt = S.speed > 0.05;
-  if(S.belt) S.paused = false;
+  if(S.belt) devRunning();
   if(S.target == null && S.belt) S.target = S.speed;
 }
 
@@ -507,7 +507,7 @@ function parseHnk(v){
   if(t === 0x92){
     S.speed = (b[6]||0)/10;
     S.belt = S.speed > 0.05;
-    if(S.belt) S.paused = false;
+    if(S.belt) devRunning();
     if(S.target == null && S.belt) S.target = S.speed;
   }else if(t === 0x91){
     const run = b[6] === 0xF3;
@@ -521,7 +521,11 @@ function parseHnk(v){
 // Datenkanal FEE7/FEC8: Frames "FA F1 <Typ> ... <Summe>"
 const C_FEC8 = U(0xfec8);
 let fecStatLog = 0, fecLastT = -1, fecSpeed = 0, fecState = null, fecLastKcal = -1;
-let lastFec = 0, pauseWake = 0;
+// Meldet das Band "läuft", die Pause nur aufheben, wenn das nicht bloß das Ausrollen direkt nach dem
+// Anhalten ist (das Band schickt dabei noch einige Sekunden Trainingsdaten). Läuft es nach 15 s noch,
+// wurde es wohl am Band selbst bzw. per Fernbedienung wieder gestartet.
+function devRunning(){ if(S.paused && Date.now() - (S.pausedAt || 0) > 15000) S.paused = false; }
+let lastFec = 0, pauseWake = 0, lastTrain = 0;
 function parseFec8(v){
   lastFec = Date.now();
   const wp = $("#warnProto"); if(wp.style.display === "block" && /Standby/.test(wp.textContent)) wp.style.display = "none";
@@ -533,7 +537,7 @@ function parseFec8(v){
     const st = b[7];
     if(st !== fecState){ fecState = st; log("Status "+st.toString(16)+" ("+(st===0 ? "steht" : (st&0xF0)===0xF0 ? "Countdown" : "läuft")+")"); }
     if(st === 0x00){ S.speed = 0; S.belt = false; fecSpeed = 0; fecLastKcal = -1; }
-    else if((st & 0xF0) !== 0xF0 && b[6]){ fecSpeed = b[6]/10; S.speed = fecSpeed; S.belt = true; S.paused = false; }
+    else if((st & 0xF0) !== 0xF0 && b[6]){ fecSpeed = b[6]/10; S.speed = fecSpeed; S.belt = true; devRunning(); }
   }else if(t === 0x22 && b.length >= 9){
     // Bestätigung eines Befehls
     if(b[7] === 0x11 && b[6]){ fecSpeed = b[6]/10; if(S.belt) S.speed = fecSpeed; }
@@ -542,7 +546,8 @@ function parseFec8(v){
     // Trainingsdaten: Byte 3-4 = Sekunden
     const sec = (b[3] << 8) | b[4];
     if(sec !== fecLastT && sec > 0){
-      S.belt = true; S.paused = false;
+      lastTrain = Date.now();
+      S.belt = true; devRunning();
       if(fecSpeed) S.speed = fecSpeed;
       if(S.target == null && fecSpeed) S.target = fecSpeed;
     }
@@ -570,7 +575,7 @@ function keepAlive(){
   if(S.proto !== "hnk" || !S.hw) return;
   // In der Pause schläft die Motorsteuerung sonst nach kurzer Zeit ein.
   // Der Stopp-Befehl erreicht sie nachweislich und ist bei stehendem Band harmlos.
-  if(S.paused && !S.belt && Date.now() - pauseWake > 30000){ pauseWake = Date.now(); hnkWrite(HNK_STOP); return; }
+  if(S.paused && (!S.belt || Date.now() - lastTrain > 5000) && Date.now() - pauseWake > 30000){ pauseWake = Date.now(); hnkWrite(HNK_STOP); return; }
   if(Date.now() - hnkLast > 15000) hnkWrite(HNK_READY);
 }
 try{
@@ -634,12 +639,12 @@ async function cmdPause(){
   if(S.proto === "hnk"){
     // Band kennt keine echte Pause: anhalten, Geschwindigkeit merken, Training läuft weiter
     if(S.speed > 0 || S.target) S.target = S.target || S.speed;
-    S.paused = true;
+    S.paused = true; S.pausedAt = Date.now();
     await hnkWrite(HNK_STOP);
     say("Pause");
     return;
   }
-  await ensureControl(); await cpWrite([0x08,0x02]); S.paused = true; }
+  await ensureControl(); await cpWrite([0x08,0x02]); S.paused = true; S.pausedAt = Date.now(); }
 async function cmdStop(){
   stopProgram(false);
   if(S.proto === "hnk" && S.hw){ await hnkWrite(HNK_STOP); }
@@ -693,8 +698,8 @@ function endSession(){
   const v = sessionVals();
   S.session = null;
   releaseWake();
-  log("Training beendet: "+fmtTime(v.time)+", "+v.dist.toFixed(2)+" km, "+Math.round(v.kcal)+" kcal berechnet / "+Math.round(S.kcalBand)+" kcal laut Band");
   if(v.time < 30 || v.dist < 0.01) return;
+  log("Training beendet: "+fmtTime(v.time)+", "+v.dist.toFixed(2)+" km, "+Math.round(v.kcal)+" kcal berechnet / "+Math.round(S.kcalBand)+" kcal laut Band");
   const h = store.get("hist", []);
   h.unshift({date:s.start, time:Math.round(v.time), dist:+v.dist.toFixed(3), kcal:Math.round(v.kcal)});
   store.set("hist", h);
